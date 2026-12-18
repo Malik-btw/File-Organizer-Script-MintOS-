@@ -1,154 +1,157 @@
-# File Organizer for Linux
+<p align="center">
+  <img src="assets/banner.svg" alt="File Organizer for Linux banner: Preview-First CLI, Zero-Overwrite Hard-Link Moves, SHA-256 Duplicate Scanner" width="864"/>
+</p>
 
-A preview-first Python command-line utility that organizes loose files and
-reports duplicate files and folders without automatically deleting anything.
+<p align="center">
+  <img src="https://img.shields.io/badge/Platform-Linux-1b2429?style=flat-square&logo=linux&logoColor=86be43&labelColor=11181c" alt="Platform: Linux"/>
+  <img src="https://img.shields.io/badge/Python-3.10%2B-1b2429?style=flat-square&logo=python&logoColor=6ee7b7&labelColor=11181c" alt="Python 3.10+"/>
+  <img src="https://img.shields.io/badge/Dependencies-Stdlib%20Only-1b2429?style=flat-square&labelColor=11181c&color=86be43" alt="Dependencies: Stdlib Only"/>
+  <img src="https://img.shields.io/badge/Extensions-61%20%2B%20Others-1b2429?style=flat-square&labelColor=11181c&color=6ee7b7" alt="61 Extensions plus Others"/>
+</p>
 
-I started this project while learning Python, Linux, and Git. The first version
-was a small extension-based organizer for my Downloads folder. I later revisited
-it as an experiment in AI-assisted development: I wanted to see how well
-"vibe coding" could work on a real utility when paired with deliberate review
-and testing.
+A preview-first Python command-line utility for Linux that organizes loose files into category folders and detects duplicate files and folders using SHA-256 hashing without deleting anything automatically.
 
-## What it does
+## Highlights
 
-- Previews planned moves before changing files.
-- Sorts loose files into category folders inside Downloads.
-- Keeps existing project folders intact.
-- Preserves both files when destination names conflict.
-- Recognizes common document, image, video, audio, and archive formats.
-- Handles compound extensions such as `.tar.gz`.
-- Reports duplicate files by comparing SHA-256 content hashes.
-- Reports folders with matching relative names, structure, and contents.
-- Skips hidden entries, symbolic links, temporary downloads, and the script
-  itself.
-- Uses only the Python standard library.
+| Feature | How It Works |
+| --- | --- |
+| **Preview-First Workflow** | Default execution prints the full move plan and leaves every file untouched until `--apply` is passed. |
+| **Zero-Overwrite Hard-Link Moves** | Links each file inside a `dir_fd`-pinned category folder, re-stats source and destination, and unlinks the original entry without copying file data. |
+| **Compound Extension Routing** | Matches 61 extensions longest-first so `.tar.gz`, `.tar.bz2`, `.tar.xz`, and `.tar.zst` sort cleanly into `Archives` while preserving original case on rename. |
+| **Read-Only SHA-256 Duplicate Scanner** | Recursively hashes regular files and computes canonical JSON digests for subfolders while ignoring hard-link aliases in file groups. |
 
-## Quick start
+<p align="center">
+  <img src="assets/safe-move-flow.svg" alt="Four-step safe move pipeline: 1. PREVIEW snapshots content_signature, 2. LINK uses os.link via dir_fd with (2) collision rename, 3. VERIFY re-stats source and destination, 4. UNLINK drops the original entry with zero extra copy" width="864"/>
+</p>
 
-### Requirements
+## Quick Start
 
-- Linux
-- Python 3.10 or newer
-
-Clone the repository and enter its directory:
+**Requirements:** Linux and Python 3.10 or newer. Zero third-party packages are required.
 
 ```bash
 git clone https://github.com/Malik-btw/File-Organizer-Script-MintOS-.git
 cd File-Organizer-Script-MintOS-
 ```
 
-Preview how loose files in `~/Downloads` would be organized:
+Note the trailing hyphen in the repository and directory name (`File-Organizer-Script-MintOS-`).
 
 ```bash
+# Preview loose files in ~/Downloads (default target; makes zero changes)
 python3 file_organizer.py
-```
 
-Review the preview, then apply the moves:
-
-```bash
+# Apply the previewed moves
 python3 file_organizer.py --apply
-```
 
-Generate a read-only duplicate report:
-
-```bash
+# Run a read-only duplicate file and folder report
 python3 file_organizer.py --duplicates
-```
 
-Use a different folder:
-
-```bash
+# Target a specific directory
 python3 file_organizer.py --folder "/path/to/folder"
 python3 file_organizer.py --folder "/path/to/folder" --duplicates
-```
 
-View every available option:
-
-```bash
+# Display all command-line options
 python3 file_organizer.py --help
 ```
 
-## Categories
+`--apply` and `--duplicates` are mutually exclusive flags.
 
-| Folder | Examples |
-| --- | --- |
-| `Documents` | PDF, DOCX, TXT, Markdown, spreadsheets, presentations, CSV, EPUB |
-| `Images` | JPG, PNG, GIF, WebP, SVG, TIFF, HEIC, AVIF |
-| `Videos` | MP4, MOV, AVI, MKV, WebM, MPEG, WMV |
-| `Music` | MP3, WAV, FLAC, OGG, Opus, AAC, M4A |
-| `Archives` | ZIP, RAR, 7Z, TAR, TAR.GZ, TAR.XZ, GZ, Zstandard |
-| `Others` | Files that do not match another category |
+<p align="center">
+  <img src="assets/terminal-demo.svg" alt="Mint-themed terminal showing illustrative preview moves, skipped entries, intact directory, and duplicate scan ignoring hard-link aliases" width="864"/>
+</p>
 
-## Safety behavior
+## Technical Reference
 
-Running the script without an action flag creates a preview and makes no
-changes. Duplicate scans are also read-only; the script never chooses which
-copy to delete.
+<details>
+<summary><strong>All 61 extensions &amp; skip rules</strong></summary>
+<p>Extensions are sorted by length descending before matching so compound archive extensions match before single-dot suffixes. Any regular file that matches zero listed extensions routes to <code>Others</code>.</p>
+<table>
+  <thead>
+    <tr><th>Category Folder</th><th>Count</th><th>Extensions</th></tr>
+  </thead>
+  <tbody>
+    <tr><td><code>Documents</code></td><td>16</td><td><code>.pdf</code> <code>.doc</code> <code>.docx</code> <code>.odt</code> <code>.txt</code> <code>.md</code> <code>.rtf</code> <code>.xls</code> <code>.xlsx</code> <code>.ods</code> <code>.csv</code> <code>.tsv</code> <code>.ppt</code> <code>.pptx</code> <code>.odp</code> <code>.epub</code></td></tr>
+    <tr><td><code>Images</code></td><td>12</td><td><code>.jpg</code> <code>.jpeg</code> <code>.png</code> <code>.gif</code> <code>.webp</code> <code>.svg</code> <code>.bmp</code> <code>.tif</code> <code>.tiff</code> <code>.avif</code> <code>.heic</code> <code>.ico</code></td></tr>
+    <tr><td><code>Videos</code></td><td>9</td><td><code>.mp4</code> <code>.mov</code> <code>.avi</code> <code>.mkv</code> <code>.webm</code> <code>.m4v</code> <code>.mpeg</code> <code>.mpg</code> <code>.wmv</code></td></tr>
+    <tr><td><code>Music</code></td><td>9</td><td><code>.mp3</code> <code>.wav</code> <code>.flac</code> <code>.ogg</code> <code>.opus</code> <code>.aac</code> <code>.m4a</code> <code>.wma</code> <code>.aiff</code></td></tr>
+    <tr><td><code>Archives</code></td><td>15</td><td><code>.tar.gz</code> <code>.tar.bz2</code> <code>.tar.xz</code> <code>.tar.zst</code> <code>.zip</code> <code>.rar</code> <code>.7z</code> <code>.tar</code> <code>.tgz</code> <code>.tbz2</code> <code>.txz</code> <code>.gz</code> <code>.bz2</code> <code>.xz</code> <code>.zst</code></td></tr>
+    <tr><td><code>Others</code></td><td>Fallback</td><td>Regular files outside the 61 extensions above</td></tr>
+  </tbody>
+</table>
+<p><strong>Skip rules during organization:</strong></p>
+<ul>
+  <li>Symbolic links (<code>symbolic link</code>)</li>
+  <li>Hidden entries / dotfiles starting with <code>.</code> (<code>hidden entry</code>)</li>
+  <li>The organizer script itself (<code>file_organizer.py</code> or matching resolved path)</li>
+  <li>Non-regular files such as FIFOs, sockets, and device nodes (<code>not a regular file</code>)</li>
+  <li>8 unfinished or temporary suffixes: <code>.part</code> <code>.partial</code> <code>.crdownload</code> <code>.download</code> <code>.tmp</code> <code>.temp</code> <code>.swp</code> <code>.swx</code></li>
+  <li>Existing directories stay intact in place (neither moved nor listed as skipped)</li>
+</ul>
+<p>Printed skipped-entry notes are capped at 20 lines, followed by <code>... and N more</code> when additional entries were skipped.</p>
+</details>
 
-When `--apply` is used, the script creates a hard link at the destination,
-verifies the source and destination, and then removes the original directory
-entry. This approach prevents accidental overwrites and avoids creating a
-second full copy on a nearly full drive. Because it relies on Linux filesystem
-features, the source and category folders must support hard links on the same
-filesystem.
+<details>
+<summary><strong>Duplicate detection internals</strong></summary>
+<p>Running <code>--duplicates</code> performs a read-only recursive scan and never moves, renames, or deletes any file or folder.</p>
+<ul>
+  <li><strong>Safe file opening:</strong> Files open with <code>os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK</code> to avoid symlink traversal and prevent blocking on named pipes (FIFOs).</li>
+  <li><strong>Stability checks:</strong> Each file is read in 1 MiB chunks for SHA-256 hashing. A full metadata signature <code>(st_dev, st_ino, st_mode, st_size, st_mtime_ns, st_ctime_ns)</code> is checked before hashing, via <code>os.fstat</code> after reading, and again with <code>lstat</code> to reject files that changed mid-scan.</li>
+  <li><strong>Hard-link alias deduplication:</strong> Matching file groups key entries by <code>(st_dev, st_ino)</code>. Extra directory entries pointing to the same inode are counted as ignored aliases because they already share storage.</li>
+  <li><strong>Canonical JSON folder digest:</strong> Subfolder records store child types, names, sizes, and child digests serialized with <code>json.dumps(records, ensure_ascii=True, separators=(",", ":"))</code> and hashed with SHA-256. Permissions and timestamps are excluded from folder matching.</li>
+  <li><strong>Completeness rule:</strong> If a folder contains any skipped or unreadable entry, or changes during the scan, it is excluded from duplicate folder matching. Empty folders contribute to their parent digest and stay out of standalone duplicate folder listings.</li>
+  <li><strong>Progress &amp; overlap note:</strong> Progress prints to <code>stderr</code> every 100 scanned files. Nested duplicate folder groups can overlap, so displayed group sizes should never be summed as reclaimable disk space.</li>
+</ul>
+</details>
 
-If a destination name already exists, the script keeps both files and chooses
-a name such as `report (2).pdf`. Existing directories are left in place so
-projects are not split apart.
+<details>
+<summary><strong>Safety guarantees, CLI flags &amp; exit codes</strong></summary>
+<p><strong>Move safety guarantees:</strong></p>
+<ul>
+  <li><strong>Pinned directory descriptors:</strong> Both the target root and each category folder open with <code>os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW</code>. Category symlinks raise an error immediately.</li>
+  <li><strong>TOCTOU re-stat checks:</strong> Moves compare <code>content_signature</code> (<code>st_dev, st_ino, st_mode, st_size, st_mtime_ns</code>) between preview and apply, then re-stat both source and newly linked destination before calling <code>os.unlink</code>. On mismatch, the original entry is kept and an error prints.</li>
+  <li><strong>Collision naming:</strong> When a destination filename already exists or is reserved by an earlier planned move, the script appends <code> (2)</code>, <code> (3)</code>, and so on while keeping compound extensions and original capitalization intact (for example, <code>archive (2).tar.gz</code> and <code>PHOTO (2).JPG</code>).</li>
+  <li><strong>Disk usage behavior:</strong> Moves require hard-link support on the same filesystem as the source folder. Because links share existing data blocks, organizing does not free disk space.</li>
+</ul>
+<table>
+  <thead>
+    <tr><th>Flag</th><th>Default</th><th>Description</th></tr>
+  </thead>
+  <tbody>
+    <tr><td><code>--folder PATH</code></td><td><code>~/Downloads</code></td><td>Existing directory to organize or scan for duplicates.</td></tr>
+    <tr><td><code>--apply</code></td><td>Off (preview)</td><td>Execute the planned hard-link moves. Mutually exclusive with <code>--duplicates</code>.</td></tr>
+    <tr><td><code>--duplicates</code></td><td>Off</td><td>Run the read-only recursive duplicate file and folder report. Mutually exclusive with <code>--apply</code>.</td></tr>
+    <tr><td><code>-h</code>, <code>--help</code></td><td>-</td><td>Show command-line usage and exit.</td></tr>
+  </tbody>
+</table>
+<table>
+  <thead>
+    <tr><th>Exit Code</th><th>Meaning</th></tr>
+  </thead>
+  <tbody>
+    <tr><td><code>0</code></td><td>Completed with zero errors.</td></tr>
+    <tr><td><code>1</code></td><td>One or more filesystem, validation, or runtime errors occurred.</td></tr>
+    <tr><td><code>130</code></td><td>Interrupted by user (<code>KeyboardInterrupt</code>).</td></tr>
+  </tbody>
+</table>
+</details>
 
-Duplicate folder groups can overlap, so their displayed sizes should not be
-added together as an estimate of recoverable space. Review every reported group
-before removing files manually.
-
-## AI-assisted development disclosure
-
-This repository is intentionally open about its use of generative AI.
-
-I wrote the original organizer as an early Python and Linux project. For the
-current revision, curiosity led me to test "vibe coding" with GPT-6 Astra. I
-defined the desired behavior and safety requirements, and the model contributed
-substantial implementation and refactoring work.
-
-I did not treat generated code as automatically correct. I read through and
-audited the revised script, compared its behavior with my requirements, ran it
-in preview mode, exercised its organization and duplicate-reporting paths, and
-reviewed how it handled filename collisions, symbolic links, temporary files,
-and existing folders. I was impressed by what GPT-6 Astra produced, especially
-the jump from a basic sorting script to a more defensive command-line utility.
-
-This experiment also reinforced a practical lesson: AI can accelerate
-implementation, but the developer still owns the requirements, review,
-validation, and consequences of running the code. I am publishing the project
-as both a useful tool and an honest record of that learning process.
-
-## What I learned
-
-- How to turn a one-purpose script into a command-line utility with explicit
-  preview and apply modes.
-- Why filesystem automation needs collision handling and repeated checks before
-  modifying user data.
-- How content hashing differs from comparing filenames.
-- How Git fetch, rebase, commit, and push fit into a normal update workflow.
-- How to review AI-generated code instead of relying on it blindly.
-
-## Current limitations
-
-- File categories are defined in the source code rather than a configuration
-  file.
-- The script is designed for Linux and depends on same-filesystem hard links
-  when applying moves.
-- Duplicate detection hashes file contents, so a large directory may take time
-  to scan.
-- Duplicate reports require manual review and cleanup.
-
-## Possible next steps
-
-- Move category definitions into a user-editable configuration file.
-- Add an export option for duplicate reports.
-- Add automated tests to the repository.
-- Package the utility so it can be installed and run as a normal shell command.
+<details>
+<summary><strong>Limitations &amp; roadmap</strong></summary>
+<p><strong>Current limitations:</strong></p>
+<ul>
+  <li>File categories and extensions are defined inside <code>file_organizer.py</code>.</li>
+  <li>Move operations target Linux filesystems that support same-filesystem hard links.</li>
+  <li>Duplicate scans hash full file contents, so large directory trees take longer to process.</li>
+  <li>Duplicate reports require manual inspection and removal decisions.</li>
+</ul>
+<p><strong>Planned improvements:</strong></p>
+<ul>
+  <li>Move category definitions into a user-editable configuration file.</li>
+  <li>Add structured export support for duplicate reports.</li>
+  <li>Add an automated test suite covering collisions, compound extensions, symlinks, and duplicate digests.</li>
+  <li>Package the script as an installable shell command.</li>
+</ul>
+</details>
 
 ## License
 
-No license has been added yet. Until one is selected, the code remains under
-standard copyright protection.
+No license file has been added to this repository yet. Until one is selected, the code remains under standard copyright protection.
