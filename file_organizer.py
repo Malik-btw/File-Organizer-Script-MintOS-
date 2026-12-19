@@ -19,8 +19,10 @@ from __future__ import annotations
 import argparse
 import csv
 import errno
+import fcntl
 import fnmatch
 import hashlib
+import io
 import json
 import os
 import re
@@ -28,9 +30,10 @@ import stat
 import sys
 import time
 import uuid
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation, localcontext
 from pathlib import Path
 
 
@@ -93,7 +96,10 @@ PARTIAL_THRESHOLD = 2 * PARTIAL_CHUNK
 HASH_CHUNK = 1024 * 1024
 PROGRESS_INTERVAL = 1.0
 
-_SIZE_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*([a-zA-Z]*)\s*$")
+_DIR_FD_CACHE_LIMIT = 32
+_MAX_SIZE_BYTES = (1 << 63) - 1
+
+_SIZE_RE = re.compile(r"^[ \t]*(\d+(?:\.\d+)?)[ \t]*([a-zA-Z]*)[ \t]*\Z")
 _SIZE_UNITS: dict[str, int] = {
     "": 1,
     "b": 1,
@@ -170,6 +176,8 @@ class Move:
 @dataclass
 class _FileEntry:
     path: Path
+    rel_dir_parts: tuple[str, ...]
+    name: str
     rel_posix: str
     size: int
     inode: tuple[int, int]
@@ -230,6 +238,8 @@ def parse_size(raw: int | str) -> int:
     if isinstance(raw, int):
         if raw < 0:
             raise ValueError(f"size must be non-negative: {raw}")
+        if raw > _MAX_SIZE_BYTES:
+            raise ValueError(f"size overflows supported range: {raw}")
         return raw
     if not isinstance(raw, str):
         raise ValueError(f"invalid size value: {raw!r}")
@@ -240,7 +250,26 @@ def parse_size(raw: int | str) -> int:
     multiplier = _SIZE_UNITS.get(unit.lower())
     if multiplier is None:
         raise ValueError(f"unknown size unit {unit!r} in {raw!r}")
-    return int(float(amount_str) * multiplier)
+    int_part = amount_str.split(".", 1)[0].lstrip("0")
+    if len(int_part) > 20:
+        raise ValueError(f"size overflows supported range: {raw!r}")
+    try:
+        if "." not in amount_str:
+            value = int(amount_str) * multiplier
+        else:
+            with localcontext() as ctx:
+                ctx.prec = max(28, len(amount_str) + 20)
+                exact = Decimal(amount_str) * Decimal(multiplier)
+            if exact != exact.to_integral_value():
+                raise ValueError(f"size must be a whole number of bytes: {raw!r}")
+            value = int(exact)
+    except (InvalidOperation, OverflowError, ValueError) as error:
+        if isinstance(error, ValueError) and "whole number of bytes" in str(error):
+            raise
+        raise ValueError(f"invalid size string: {raw!r}") from error
+    if value > _MAX_SIZE_BYTES:
+        raise ValueError(f"size overflows supported range: {raw!r}")
+    return value
 
 
 def content_signature(info: os.stat_result) -> tuple[int, int, int, int, int]:
@@ -272,13 +301,16 @@ def resolve_default_downloads() -> Path:
     """Resolve the user's Downloads folder without executing shell code."""
     env_dir = os.environ.get("XDG_DOWNLOAD_DIR")
     if env_dir:
-        return Path(env_dir).expanduser()
+        expanded = os.path.expanduser(env_dir)
+        if os.path.isabs(expanded):
+            return Path(expanded)
     user_dirs = _xdg_dir("XDG_CONFIG_HOME", Path.home() / ".config") / "user-dirs.dirs"
     try:
         text = user_dirs.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return Path.home() / "Downloads"
     home = str(Path.home())
+    chosen: Path | None = None
     for raw_line in text.splitlines():
         line = raw_line.strip()
         if not line or line.startswith("#") or not line.startswith("XDG_DOWNLOAD_DIR="):
@@ -298,15 +330,31 @@ def resolve_default_downloads() -> Path:
         elif value.startswith("${HOME}/"):
             value = home + value[len("${HOME}"):]
         if value:
-            return Path(value).expanduser()
-    return Path.home() / "Downloads"
+            expanded = os.path.expanduser(value)
+            if os.path.isabs(expanded):
+                chosen = Path(expanded)
+    return chosen if chosen is not None else Path.home() / "Downloads"
+
+
+def _open_regular_read(path: Path, description: str, *, errors: str = "strict") -> io.TextIOWrapper:
+    """Open an existing regular file for reading without following symlinks or blocking."""
+    fd = os.open(path, FILE_FLAGS)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise OSError(errno.EINVAL, f"{description} is not a regular file: {str(path)!r}")
+        return os.fdopen(fd, "r", encoding="utf-8", errors=errors)
+    except BaseException:
+        os.close(fd)
+        raise
 
 
 def _validate_category_name(name: object) -> str:
     if not isinstance(name, str):
         raise ValueError(f"category name must be a string: {name!r}")
-    if (not name or name in (".", "..") or name.startswith(".")
-            or "/" in name or "\0" in name):
+    if (not name or not name.strip() or name in (".", "..") or name.startswith(".")
+            or "/" in name or "\0" in name
+            or any(ord(c) < 32 or ord(c) == 127 for c in name)):
         raise ValueError(f"unsafe category name: {name!r}")
     return name
 
@@ -319,7 +367,8 @@ def _validate_extensions(exts: object, category: str) -> list[str]:
         if not isinstance(ext, str):
             raise ValueError(f"extension in {category!r} must be a string: {ext!r}")
         normalized = ext.lower()
-        if not normalized.startswith(".") or len(normalized) <= 1 or "/" in normalized or "\0" in normalized:
+        if (not normalized.startswith(".") or len(normalized) <= 1 or normalized == ".."
+                or "/" in normalized or "\0" in normalized):
             raise ValueError(f"invalid extension {ext!r} in category {category!r}")
         result.append(normalized)
     return result
@@ -328,12 +377,15 @@ def _validate_extensions(exts: object, category: str) -> list[str]:
 def load_config(path: Path | None, explicit: bool) -> Config:
     """Load optional JSON configuration file with strict validation."""
     cfg_path = path if path is not None else default_config_path()
-    if not cfg_path.exists():
+    try:
+        with _open_regular_read(cfg_path, "config file") as stream:
+            text = stream.read()
+    except FileNotFoundError:
         if explicit:
             raise FileNotFoundError(f"config file not found: {str(cfg_path)!r}")
         return Config()
     try:
-        raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+        raw = json.loads(text)
     except json.JSONDecodeError as error:
         raise ValueError(f"invalid JSON in config {str(cfg_path)!r}: {error}") from error
     if not isinstance(raw, dict):
@@ -469,7 +521,7 @@ def split_extension(filename: str, extensions: list[tuple[str, str]] = EXTENSION
     return stem, actual_suffix
 
 
-def fs_name_max(root: Path) -> int:
+def fs_name_max(root: Path | int) -> int:
     try:
         value = os.statvfs(root).f_namemax
         return value if value > 0 else 255
@@ -502,7 +554,7 @@ def _fit_filename(stem: str, suffix: str, number: int | None, name_max: int) -> 
     suffix_bytes = _utf8_len(suffix)
     tag_bytes = _utf8_len(tag)
     budget = name_max - suffix_bytes - tag_bytes
-    if budget < 0:
+    if budget < 0 or (number is None and budget == 0):
         raise OSError(
             errno.ENAMETOOLONG,
             f"filename extension exceeds filesystem limit ({name_max} bytes)",
@@ -520,7 +572,11 @@ def unused_destination(
     dir_fd: int | None = None,
     tried: set[str] | None = None,
 ) -> Path:
-    """Return an unused destination Path within name_max UTF-8 bytes."""
+    """Return an unused destination Path within name_max UTF-8 bytes.
+
+    When dir_fd is None, only `reserved` (and `tried`) are checked; pass an open
+    directory fd to also check existing entries on disk.
+    """
     reserved_names = {
         item.name if isinstance(item, Path) else item
         for item in reserved
@@ -619,6 +675,10 @@ def _open_or_create_subdir_chain(
         result = current_fd
         current_fd = None
         return result, created
+    except BaseException:
+        if created:
+            _cleanup_empty_dirs(root_fd, created)
+        raise
     finally:
         if current_fd is not None:
             os.close(current_fd)
@@ -657,17 +717,22 @@ def plan_moves(
     *,
     by_date: bool = False,
     exclude: tuple[str, ...] = (),
+    root_fd: int | None = None,
 ) -> tuple[list[Move], list[str], list[str]]:
     moves: list[Move] = []
     skipped: list[str] = []
     errors: list[str] = []
     reserved: dict[tuple[str, ...], set[str]] = defaultdict(set)
-    name_max = fs_name_max(root)
-    dir_fds: dict[tuple[str, ...], int | None] = {}
+    dir_fds: OrderedDict[tuple[str, ...], int] = OrderedDict()
+    missing_dirs: set[tuple[str, ...]] = set()
 
-    root_fd = os.open(root, DIR_FLAGS)
+    own_root_fd = root_fd is None
+    active_root_fd = os.open(root, DIR_FLAGS) if own_root_fd else root_fd
+    assert active_root_fd is not None
+    name_max = fs_name_max(active_root_fd)
     try:
-        with os.scandir(root) as it:
+        # CPython's os.scandir(int_fd) takes ownership of and closes the passed fd.
+        with os.scandir(os.dup(active_root_fd)) as it:
             entries = sorted(it, key=lambda e: e.name)
         for entry in entries:
             source = root / entry.name
@@ -698,9 +763,24 @@ def plan_moves(
                     dest_parts: tuple[str, ...] = (category, f"{dt.year:04d}", f"{dt.month:02d}")
                 else:
                     dest_parts = (category,)
-                if dest_parts not in dir_fds:
-                    dir_fds[dest_parts] = _open_existing_subdir_chain(root_fd, dest_parts)
-                dest_fd = dir_fds[dest_parts]
+                dest_fd: int | None
+                if dest_parts in missing_dirs:
+                    dest_fd = None
+                elif dest_parts in dir_fds:
+                    dir_fds.move_to_end(dest_parts)
+                    dest_fd = dir_fds[dest_parts]
+                else:
+                    dest_fd = _open_existing_subdir_chain(active_root_fd, dest_parts)
+                    if dest_fd is None:
+                        missing_dirs.add(dest_parts)
+                    else:
+                        if len(dir_fds) >= _DIR_FD_CACHE_LIMIT:
+                            _, evicted_fd = dir_fds.popitem(last=False)
+                            try:
+                                os.close(evicted_fd)
+                            except OSError:
+                                pass
+                        dir_fds[dest_parts] = dest_fd
                 dest_name = _unused_filename(
                     entry.name,
                     config.extensions,
@@ -714,9 +794,12 @@ def plan_moves(
                 errors.append(f"{label(source, root)}: {error}")
     finally:
         for fd in dir_fds.values():
-            if fd is not None:
+            try:
                 os.close(fd)
-        os.close(root_fd)
+            except OSError:
+                pass
+        if own_root_fd:
+            os.close(active_root_fd)
     return moves, skipped, errors
 
 
@@ -724,15 +807,19 @@ def move_without_overwriting(
     move: Move,
     config: Config,
     name_max: int,
+    *,
+    root_fd: int | None = None,
 ) -> tuple[str, list[str]]:
     """Move on Linux without overwriting a destination or copying file data."""
-    root_fd = os.open(move.source.parent, DIR_FLAGS)
+    own_root_fd = root_fd is None
+    active_root_fd = os.open(move.source.parent, DIR_FLAGS) if own_root_fd else root_fd
+    assert active_root_fd is not None
     target_fd: int | None = None
     created_dirs: list[str] = []
     linked = False
     try:
-        target_fd, created_dirs = _open_or_create_subdir_chain(root_fd, move.dest_dir_parts)
-        current = os.stat(move.source.name, dir_fd=root_fd, follow_symlinks=False)
+        target_fd, created_dirs = _open_or_create_subdir_chain(active_root_fd, move.dest_dir_parts)
+        current = os.stat(move.source.name, dir_fd=active_root_fd, follow_symlinks=False)
         expected = content_signature(move.original)
         if content_signature(current) != expected:
             raise OSError("source changed since the preview; run the preview again")
@@ -744,7 +831,7 @@ def move_without_overwriting(
                 os.link(
                     move.source.name,
                     dest_name,
-                    src_dir_fd=root_fd,
+                    src_dir_fd=active_root_fd,
                     dst_dir_fd=target_fd,
                     follow_symlinks=False,
                 )
@@ -768,50 +855,80 @@ def move_without_overwriting(
                 raise
         dest_rel = "/".join((*move.dest_dir_parts, dest_name))
         linked_stat = os.stat(dest_name, dir_fd=target_fd, follow_symlinks=False)
-        current = os.stat(move.source.name, dir_fd=root_fd, follow_symlinks=False)
+        current = os.stat(move.source.name, dir_fd=active_root_fd, follow_symlinks=False)
         if content_signature(linked_stat) != expected or content_signature(current) != expected:
             raise OSError(
                 "source changed during the move; original retained; "
                 f"inspect possible extra link {dest_rel!r}"
             )
-        os.unlink(move.source.name, dir_fd=root_fd)
+        try:
+            os.unlink(move.source.name, dir_fd=active_root_fd)
+        except OSError as error:
+            raise OSError(
+                error.errno,
+                f"linked destination {dest_rel!r} created, but failed to remove "
+                f"original {move.source.name!r} (extra hard link remains): {error.strerror}",
+            ) from error
         return dest_rel, created_dirs
     except BaseException:
         if not linked and created_dirs:
-            _cleanup_empty_dirs(root_fd, created_dirs)
+            _cleanup_empty_dirs(active_root_fd, created_dirs)
         raise
     finally:
         if target_fd is not None:
             os.close(target_fd)
-        os.close(root_fd)
+        if own_root_fd:
+            os.close(active_root_fd)
 
 
 def _ensure_private_dir(path: Path) -> None:
-    if path.exists():
-        return
-    missing: list[Path] = []
-    cur = path
-    while not cur.exists():
-        missing.append(cur)
-        if cur.parent == cur:
-            break
-        cur = cur.parent
-    for directory in reversed(missing):
-        try:
-            os.mkdir(directory, 0o700)
-        except FileExistsError:
-            pass
+    """Create directories step-by-step via dir_fd without following symlinks."""
+    if path.is_absolute():
+        current_fd = os.open(os.sep, DIR_FLAGS)
+        parts = [part for part in path.parts if part and part != os.sep]
+    else:
+        current_fd = os.open(".", DIR_FLAGS)
+        parts = [part for part in path.parts if part and part != "."]
+    try:
+        for part in parts:
+            was_created = False
+            try:
+                os.mkdir(part, 0o700, dir_fd=current_fd)
+                was_created = True
+            except FileExistsError:
+                pass
+            next_fd = os.open(part, DIR_FLAGS, dir_fd=current_fd)
+            os.close(current_fd)
+            current_fd = next_fd
+            if was_created:
+                os.fchmod(current_fd, 0o700)
+    finally:
+        os.close(current_fd)
 
 
 def _append_history(history_path: Path, record: dict[str, object]) -> None:
     _ensure_private_dir(history_path.parent)
     line = (json.dumps(record, ensure_ascii=True, separators=(",", ":")) + "\n").encode("utf-8")
-    fd = os.open(history_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    fd = os.open(
+        history_path,
+        os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | os.O_NONBLOCK,
+        0o600,
+    )
     try:
-        view = memoryview(line)
-        written = 0
-        while written < len(view):
-            written += os.write(fd, view[written:])
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise OSError(errno.EINVAL, f"history file is not a regular file: {str(history_path)!r}")
+        if (info.st_mode & 0o777) != 0o600:
+            os.fchmod(fd, 0o600)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        try:
+            view = memoryview(line)
+            written = 0
+            while written < len(view):
+                written += os.write(fd, view[written:])
+            os.fsync(fd)
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
     finally:
         os.close(fd)
 
@@ -820,12 +937,14 @@ def _load_history_runs(
     history_path: Path,
 ) -> tuple[list[dict[str, object]], set[str], dict[str, set[str]]]:
     """Return (run_records, undone_run_ids, partial_reverted_destinations)."""
-    if not history_path.exists():
+    try:
+        stream = _open_regular_read(history_path, "history file", errors="replace")
+    except FileNotFoundError:
         return [], set(), {}
     runs: list[dict[str, object]] = []
     undone: set[str] = set()
     partial: dict[str, set[str]] = defaultdict(set)
-    with history_path.open("r", encoding="utf-8", errors="replace") as stream:
+    with stream:
         for line_no, raw_line in enumerate(stream, start=1):
             line = raw_line.strip()
             if not line:
@@ -915,7 +1034,14 @@ def _revert_single_move(
                 "file changed during undo; destination retained; "
                 f"inspect possible extra link {src_rel!r}"
             )
-        os.unlink(dst_name, dir_fd=dst_dir_fd)
+        try:
+            os.unlink(dst_name, dir_fd=dst_dir_fd)
+        except OSError as error:
+            raise OSError(
+                error.errno,
+                f"restored link created at {src_rel!r}, but failed to remove "
+                f"destination {dst_rel!r} (extra hard link remains): {error.strerror}",
+            ) from error
     finally:
         if dst_dir_fd is not None:
             os.close(dst_dir_fd)
@@ -951,7 +1077,7 @@ def undo_last_run(
     run_id = str(target_run["run_id"])
     raw_root = target_run.get("root")
     raw_moves = target_run.get("moves")
-    if not isinstance(raw_root, str) or not os.path.isabs(raw_root):
+    if not isinstance(raw_root, str) or "\0" in raw_root or not os.path.isabs(raw_root):
         print(f"ERROR: Invalid root path in history run {run_id!r}.", file=sys.stderr)
         return 1
     if not isinstance(raw_moves, list):
@@ -964,24 +1090,31 @@ def undo_last_run(
         f"UNDO {'DRY RUN' if dry_run else 'PLAN'} — run {run_id} "
         f"({target_run.get('timestamp', 'unknown time')})"
     )
-    if not root.is_dir():
-        print(f"ERROR: recorded root directory does not exist: {str(root)!r}", file=sys.stderr)
+    try:
+        root_fd = os.open(root, DIR_FLAGS)
+    except OSError as error:
+        print(
+            f"ERROR: recorded root directory is not accessible: {str(root)!r}: {error}",
+            file=sys.stderr,
+        )
         return 1
 
     already_reverted = partial.get(run_id, set())
     pending = [
         entry for entry in reversed(raw_moves)
-        if not (isinstance(entry, dict) and entry.get("destination") in already_reverted)
+        if not (
+            isinstance(entry, dict)
+            and isinstance(entry.get("destination"), str)
+            and entry["destination"] in already_reverted
+        )
     ]
 
     errors: list[str] = []
     reverted_dests: list[str] = []
-    dirs_to_cleanup: list[str] = []
-    root_fd = os.open(root, DIR_FLAGS)
     try:
         for raw_entry in pending:
             try:
-                src_rel, dst_rel, expected, created_dirs = _validate_history_move(raw_entry)
+                src_rel, dst_rel, expected, _ = _validate_history_move(raw_entry)
             except ValueError as error:
                 errors.append(str(error))
                 continue
@@ -992,11 +1125,22 @@ def undo_last_run(
                 else:
                     print(f"REVERTED: {dst_rel!r} -> {src_rel!r}")
                 reverted_dests.append(dst_rel)
-                dirs_to_cleanup.extend(created_dirs)
             except OSError as error:
                 errors.append(f"{dst_rel!r} -> {src_rel!r}: {error}")
-        if not dry_run and dirs_to_cleanup:
-            _cleanup_empty_dirs(root_fd, dirs_to_cleanup)
+        if not dry_run:
+            reverted_set = already_reverted | set(reverted_dests)
+            dirs_to_cleanup: list[str] = []
+            for raw_entry in raw_moves:
+                if not isinstance(raw_entry, dict):
+                    continue
+                dst = raw_entry.get("destination")
+                if not isinstance(dst, str) or dst not in reverted_set:
+                    continue
+                created_dirs = raw_entry.get("created_dirs", [])
+                if isinstance(created_dirs, list):
+                    dirs_to_cleanup.extend(d for d in created_dirs if _is_safe_rel_path(d))
+            if dirs_to_cleanup:
+                _cleanup_empty_dirs(root_fd, dirs_to_cleanup)
     finally:
         os.close(root_fd)
 
@@ -1050,62 +1194,79 @@ def organize(
     history_path: Path,
 ) -> int:
     effective_apply = apply and not dry_run
-    moves, skipped, errors = plan_moves(root, config, by_date=by_date, exclude=exclude)
-    if effective_apply:
-        print("MOVE PLAN")
-    elif apply and dry_run:
-        print("DRY RUN — nothing will be changed")
-    else:
-        print("PREVIEW — nothing will be changed")
+    root_fd = os.open(root, DIR_FLAGS)
+    try:
+        moves, skipped, errors = plan_moves(
+            root, config, by_date=by_date, exclude=exclude, root_fd=root_fd
+        )
+        if effective_apply:
+            print("MOVE PLAN")
+        elif apply and dry_run:
+            print("DRY RUN — nothing will be changed")
+        else:
+            print("PREVIEW — nothing will be changed")
 
-    if not summary_only:
-        for move in moves:
-            print(f"  {label(move.source, root)} -> {move.destination_rel!r}")
-    total = sum(move.original.st_size for move in moves)
-    print(f"\n{len(moves)} loose files to organize ({human_size(total)}).")
+        if not summary_only:
+            for move in moves:
+                print(f"  {label(move.source, root)} -> {move.destination_rel!r}")
+        total = sum(move.original.st_size for move in moves)
+        print(f"\n{len(moves)} loose files to organize ({human_size(total)}).")
 
-    if effective_apply:
-        name_max = fs_name_max(root)
-        moved = 0
-        journal_moves: list[dict[str, object]] = []
-        for move in moves:
+        if effective_apply:
+            name_max = fs_name_max(root_fd)
+            moved = 0
+            journal_moves: list[dict[str, object]] = []
+            interrupted = False
             try:
-                dest_rel, created_dirs = move_without_overwriting(move, config, name_max)
-                if not summary_only:
-                    print(f"MOVED: {label(move.source, root)} -> {dest_rel!r}")
-                journal_moves.append({
-                    "source": move.source.name,
-                    "destination": dest_rel,
-                    "signature": list(content_signature(move.original)),
-                    "created_dirs": created_dirs,
-                })
-                moved += 1
-            except OSError as error:
-                errors.append(f"{label(move.source, root)}: {error}")
-        if journal_moves:
-            try:
-                _append_history(history_path, {
-                    "type": "run",
-                    "run_id": str(uuid.uuid4()),
-                    "timestamp": _utc_now_iso(),
-                    "root": str(root),
-                    "moves": journal_moves,
-                })
-            except OSError as error:
-                errors.append(f"failed to write history {str(history_path)!r}: {error}")
-        print(f"\nMoved {moved}/{len(moves)} files. Existing folders kept intact.")
-    else:
-        if not (apply and dry_run):
-            print("Run with --apply to perform these moves.")
-    print("Organizing does not free disk space. Use --duplicates for a read-only report.")
-    if summary_only:
-        if skipped:
-            print(f"Skipped {len(skipped)} entries.")
-        for message in errors:
-            print(f"ERROR: {message}", file=sys.stderr)
-    else:
-        show_notes(skipped, errors)
-    return 1 if errors else 0
+                for move in moves:
+                    try:
+                        dest_rel, created_dirs = move_without_overwriting(
+                            move, config, name_max, root_fd=root_fd
+                        )
+                        if not summary_only:
+                            print(f"MOVED: {label(move.source, root)} -> {dest_rel!r}")
+                        journal_moves.append({
+                            "source": move.source.name,
+                            "destination": dest_rel,
+                            "signature": list(content_signature(move.original)),
+                            "created_dirs": created_dirs,
+                        })
+                        moved += 1
+                    except OSError as error:
+                        errors.append(f"{label(move.source, root)}: {error}")
+            except BaseException:
+                interrupted = True
+                raise
+            finally:
+                if journal_moves:
+                    try:
+                        _append_history(history_path, {
+                            "type": "run",
+                            "run_id": str(uuid.uuid4()),
+                            "timestamp": _utc_now_iso(),
+                            "root": str(root),
+                            "moves": journal_moves,
+                        })
+                    except OSError as error:
+                        message = f"failed to write history {str(history_path)!r}: {error}"
+                        errors.append(message)
+                        if interrupted:
+                            print(f"ERROR: {message}", file=sys.stderr)
+            print(f"\nMoved {moved}/{len(moves)} files. Existing folders kept intact.")
+        else:
+            if not (apply and dry_run):
+                print("Run with --apply to perform these moves.")
+        print("Organizing does not free disk space. Use --duplicates for a read-only report.")
+        if summary_only:
+            if skipped:
+                print(f"Skipped {len(skipped)} entries.")
+            for message in errors:
+                print(f"ERROR: {message}", file=sys.stderr)
+        else:
+            show_notes(skipped, errors)
+        return 1 if errors else 0
+    finally:
+        os.close(root_fd)
 
 
 class _ProgressReporter:
@@ -1126,14 +1287,23 @@ class _ProgressReporter:
             self.last = now
 
 
+def _open_file_read_at(parent_fd: int, name: str) -> io.BufferedReader:
+    descriptor = os.open(name, FILE_FLAGS, dir_fd=parent_fd)
+    try:
+        return os.fdopen(descriptor, "rb")
+    except BaseException:
+        os.close(descriptor)
+        raise
+
+
 def _hash_partial_file(
-    path: Path,
+    parent_fd: int,
+    name: str,
     partial_cache: dict[tuple[int, int, int, int, int, int], str],
 ) -> tuple[str, os.stat_result, bool]:
     """Hash first 64 KiB + last 64 KiB of a stable regular file."""
-    descriptor = os.open(path, FILE_FLAGS)
     was_read = False
-    with os.fdopen(descriptor, "rb") as stream:
+    with _open_file_read_at(parent_fd, name) as stream:
         before = os.fstat(stream.fileno())
         if not stat.S_ISREG(before.st_mode):
             raise OSError("not a regular file")
@@ -1151,22 +1321,22 @@ def _hash_partial_file(
                 raise OSError("file changed while being read")
             partial_cache[key] = digest.hexdigest()
             was_read = True
-        if signature(path.lstat()) != key:
+        if signature(os.stat(name, dir_fd=parent_fd, follow_symlinks=False)) != key:
             raise OSError("file changed while being read")
         return partial_cache[key], before, was_read
 
 
 def _hash_full_file(
-    path: Path,
+    parent_fd: int,
+    name: str,
     full_cache: dict[tuple[int, int, int, int, int, int], str],
     progress: _ProgressReporter | None = None,
     bytes_counter: list[int] | None = None,
     files_counter: list[int] | None = None,
 ) -> tuple[str, os.stat_result, bool]:
     """Full SHA-256 of a stable regular file; never follows symlinks or blocks on FIFOs."""
-    descriptor = os.open(path, FILE_FLAGS)
     was_read = False
-    with os.fdopen(descriptor, "rb") as stream:
+    with _open_file_read_at(parent_fd, name) as stream:
         before = os.fstat(stream.fileno())
         if not stat.S_ISREG(before.st_mode):
             raise OSError("not a regular file")
@@ -1189,9 +1359,18 @@ def _hash_full_file(
                 raise OSError("file changed while being read")
             full_cache[key] = digest.hexdigest()
             was_read = True
-        if signature(path.lstat()) != key:
+        if signature(os.stat(name, dir_fd=parent_fd, follow_symlinks=False)) != key:
             raise OSError("file changed while being read")
         return full_cache[key], before, was_read
+
+
+def _safe_csv_text(text: str) -> str:
+    """Keep valid UTF-8 unchanged; escape lone surrogates so CSV output never crashes."""
+    try:
+        text.encode("utf-8", errors="strict")
+        return text
+    except UnicodeEncodeError:
+        return text.encode("utf-8", errors="backslashreplace").decode("ascii")
 
 
 def _emit_duplicate_csv(
@@ -1207,13 +1386,13 @@ def _emit_duplicate_csv(
         for path in group.paths:
             writer.writerow([
                 "file", idx, group.count, group.size,
-                group.reclaimable_bytes, 1, group.digest, path,
+                group.reclaimable_bytes, 1, group.digest, _safe_csv_text(path),
             ])
     for idx, group in enumerate(folder_groups, start=1):
         for path in group.paths:
             writer.writerow([
                 "folder", idx, group.count, group.size_per_folder,
-                group.reclaimable_bytes, group.file_count, group.digest, path,
+                group.reclaimable_bytes, group.file_count, group.digest, _safe_csv_text(path),
             ])
 
 
@@ -1255,6 +1434,7 @@ def _emit_duplicate_json(
                 "file_count": g.file_count,
                 "size_per_folder": g.size_per_folder,
                 "count": g.count,
+                "reclaimable_bytes": g.reclaimable_bytes,
                 "digest": g.digest,
                 "paths": g.paths,
             }
@@ -1263,7 +1443,17 @@ def _emit_duplicate_json(
         "skipped": skipped,
         "errors": errors,
     }
-    print(json.dumps(payload, indent=2, ensure_ascii=False))
+    print(json.dumps(payload, indent=2, ensure_ascii=True))
+
+
+def _collect_folder_inodes(node: _FolderNode, out: dict[tuple[int, int], int]) -> None:
+    for kind, _, child in node.children:
+        if kind == "directory":
+            assert isinstance(child, _FolderNode)
+            _collect_folder_inodes(child, out)
+        else:
+            assert isinstance(child, _FileEntry)
+            out[child.inode] = child.size
 
 
 def duplicate_report(
@@ -1286,16 +1476,23 @@ def duplicate_report(
     if output_format == "text":
         print("DUPLICATE REPORT — read only; scanning file contents...", flush=True)
 
-    # Pass 1: metadata-only recursive walk using os.scandir().
-    def scan(directory: Path, rel_dir: str, before: os.stat_result) -> _FolderNode | None:
+    # Pass 1: metadata-only recursive walk pinned with dir_fd and O_NOFOLLOW.
+    def scan(
+        dir_fd: int,
+        directory: Path,
+        rel_parts: tuple[str, ...],
+        before: os.stat_result,
+    ) -> _FolderNode | None:
         nonlocal scanned_files, excluded_small
+        rel_dir = "/".join(rel_parts)
         struct_items: list[tuple[str, str, int | str]] = []
         children_nodes: list[tuple[str, str, _FileEntry | _FolderNode]] = []
         complete = True
         file_count = 0
         total_size = 0
+        start_idx = len(all_files)
         try:
-            with os.scandir(directory) as it:
+            with os.scandir(os.dup(dir_fd)) as it:
                 entries = sorted(it, key=lambda e: e.name)
         except OSError as error:
             errors.append(f"{label(directory, root)}: {error}")
@@ -1319,7 +1516,14 @@ def duplicate_report(
                     complete = False
                     continue
                 if stat.S_ISDIR(info.st_mode):
-                    node = scan(child, rel_posix, info)
+                    child_fd = os.open(entry.name, DIR_FLAGS, dir_fd=dir_fd)
+                    try:
+                        child_before = os.fstat(child_fd)
+                        if signature(child_before) != signature(info):
+                            raise OSError("directory changed during scan")
+                        node = scan(child_fd, child, (*rel_parts, entry.name), child_before)
+                    finally:
+                        os.close(child_fd)
                     if node is None:
                         complete = False
                     else:
@@ -1330,6 +1534,8 @@ def duplicate_report(
                 elif stat.S_ISREG(info.st_mode):
                     file_entry = _FileEntry(
                         path=child,
+                        rel_dir_parts=rel_parts,
+                        name=entry.name,
                         rel_posix=rel_posix,
                         size=info.st_size,
                         inode=(info.st_dev, info.st_ino),
@@ -1354,11 +1560,13 @@ def duplicate_report(
                 complete = False
 
         try:
-            if signature(directory.lstat()) != signature(before):
+            if signature(os.fstat(dir_fd)) != signature(before):
                 errors.append(f"{label(directory, root)}: directory changed during scan")
+                del all_files[start_idx:]
                 complete = False
         except OSError as error:
             errors.append(f"{label(directory, root)}: {error}")
+            del all_files[start_idx:]
             complete = False
 
         if not complete:
@@ -1377,171 +1585,206 @@ def duplicate_report(
         )
         # Empty directories contribute to a parent's structure but are not
         # listed separately as duplicates worth clearing for storage space.
-        if directory != root and file_count > 0:
+        if rel_parts and file_count > 0:
             folders_by_struct[struct_sig].append(node)
         return node
 
+    root_fd: int | None = None
     try:
-        root_before = root.lstat()
-        if not stat.S_ISDIR(root_before.st_mode):
-            raise OSError("root changed or became a symbolic link")
-        scan(root, "", root_before)
+        root_fd = os.open(root, DIR_FLAGS)
+        root_before = os.fstat(root_fd)
+        scan(root_fd, root, (), root_before)
+
+        # Pass 2: hash only size-matched file candidates and structurally matched folders.
+        partial_cache: dict[tuple[int, int, int, int, int, int], str] = {}
+        full_cache: dict[tuple[int, int, int, int, int, int], str] = {}
+        failed_files: set[str] = set()
+        seen_inodes_hashed: set[tuple[int, int]] = set()
+        bytes_counter = [0]
+        hashed_counter = [0]
+
+        def _record_hashed(inode: tuple[int, int]) -> None:
+            if inode not in seen_inodes_hashed:
+                seen_inodes_hashed.add(inode)
+                hashed_counter[0] = len(seen_inodes_hashed)
+
+        def _verify_unchanged(entry: _FileEntry, actual: os.stat_result) -> None:
+            if content_signature(actual) != content_signature(entry.info):
+                raise OSError("file changed since initial metadata scan")
+
+        def _hash_entry_partial(entry: _FileEntry) -> tuple[str, os.stat_result, bool]:
+            assert root_fd is not None
+            parent_fd = _open_existing_subdir_chain(root_fd, entry.rel_dir_parts)
+            if parent_fd is None:
+                raise FileNotFoundError(
+                    errno.ENOENT,
+                    f"parent directory disappeared for {entry.rel_posix!r}",
+                )
+            try:
+                return _hash_partial_file(parent_fd, entry.name, partial_cache)
+            finally:
+                os.close(parent_fd)
+
+        def _hash_entry_full(entry: _FileEntry) -> tuple[str, os.stat_result, bool]:
+            assert root_fd is not None
+            parent_fd = _open_existing_subdir_chain(root_fd, entry.rel_dir_parts)
+            if parent_fd is None:
+                raise FileNotFoundError(
+                    errno.ENOENT,
+                    f"parent directory disappeared for {entry.rel_posix!r}",
+                )
+            try:
+                return _hash_full_file(
+                    parent_fd, entry.name, full_cache, progress, bytes_counter, hashed_counter
+                )
+            finally:
+                os.close(parent_fd)
+
+        by_size: dict[int, list[_FileEntry]] = defaultdict(list)
+        for entry in all_files:
+            by_size[entry.size].append(entry)
+
+        file_groups_raw: dict[tuple[int, str], dict[tuple[int, int], _FileEntry]] = defaultdict(dict)
+        aliases_by_group: dict[tuple[int, str], int] = defaultdict(int)
+
+        for size, entries in by_size.items():
+            distinct_inodes = {e.inode for e in entries}
+            if len(distinct_inodes) < 2:
+                continue
+
+            if size > PARTIAL_THRESHOLD:
+                partial_buckets: dict[str, list[_FileEntry]] = defaultdict(list)
+                for entry in entries:
+                    try:
+                        p_digest, info, _ = _hash_entry_partial(entry)
+                        _verify_unchanged(entry, info)
+                        _record_hashed(entry.inode)
+                        partial_buckets[p_digest].append(entry)
+                        progress.maybe_report(
+                            f"Hashing candidates: {hashed_counter[0]} files hashed..."
+                        )
+                    except OSError as error:
+                        if entry.rel_posix not in failed_files:
+                            failed_files.add(entry.rel_posix)
+                            errors.append(f"{label(entry.path, root)}: {error}")
+                candidate_buckets = [
+                    bucket for bucket in partial_buckets.values()
+                    if len({e.inode for e in bucket}) >= 2
+                ]
+            else:
+                candidate_buckets = [entries]
+
+            for bucket in candidate_buckets:
+                for entry in bucket:
+                    try:
+                        digest, info, _ = _hash_entry_full(entry)
+                        _verify_unchanged(entry, info)
+                        _record_hashed(entry.inode)
+                        group_key = (size, digest)
+                        group_distinct = file_groups_raw[group_key]
+                        if entry.inode in group_distinct:
+                            aliases_by_group[group_key] += 1
+                        else:
+                            group_distinct[entry.inode] = entry
+                    except OSError as error:
+                        if entry.rel_posix not in failed_files:
+                            failed_files.add(entry.rel_posix)
+                            errors.append(f"{label(entry.path, root)}: {error}")
+
+        file_groups: list[_FileGroup] = []
+        aliases_ignored = 0
+        for (size, digest), distinct in file_groups_raw.items():
+            if len(distinct) < 2:
+                continue
+            aliases_ignored += aliases_by_group.get((size, digest), 0)
+            paths = sorted(e.rel_posix for e in distinct.values())
+            count = len(paths)
+            file_groups.append(_FileGroup(
+                size=size,
+                count=count,
+                reclaimable_bytes=size * (count - 1),
+                digest=digest,
+                paths=paths,
+            ))
+        file_groups.sort(key=lambda g: (-g.reclaimable_bytes, g.paths[0]))
+        reclaimable_file_bytes = sum(g.reclaimable_bytes for g in file_groups)
+
+        # Folder content digesting for structurally matching nonempty folders only.
+        folder_digest_cache: dict[str, str | None] = {}
+
+        def compute_folder_digest(node: _FolderNode) -> str | None:
+            if node.rel_posix in folder_digest_cache:
+                return folder_digest_cache[node.rel_posix]
+            records: list[tuple[str, str, int | str]] = []
+            for kind, name, child in node.children:
+                if kind == "directory":
+                    assert isinstance(child, _FolderNode)
+                    child_digest = compute_folder_digest(child)
+                    if child_digest is None:
+                        folder_digest_cache[node.rel_posix] = None
+                        return None
+                    records.append(("directory", name, child_digest))
+                else:
+                    assert isinstance(child, _FileEntry)
+                    if child.rel_posix in failed_files:
+                        folder_digest_cache[node.rel_posix] = None
+                        return None
+                    try:
+                        digest, info, _ = _hash_entry_full(child)
+                        _verify_unchanged(child, info)
+                        _record_hashed(child.inode)
+                        records.append(("file", name, info.st_size, digest))
+                    except OSError as error:
+                        failed_files.add(child.rel_posix)
+                        errors.append(f"{label(child.path, root)}: {error}")
+                        folder_digest_cache[node.rel_posix] = None
+                        return None
+            folder_digest = hashlib.sha256(
+                json.dumps(records, ensure_ascii=True, separators=(",", ":")).encode("utf-8")
+            ).hexdigest()
+            folder_digest_cache[node.rel_posix] = folder_digest
+            return folder_digest
+
+        folders_by_digest: dict[str, list[_FolderNode]] = defaultdict(list)
+        for nodes in folders_by_struct.values():
+            if len(nodes) < 2:
+                continue
+            for node in nodes:
+                digest = compute_folder_digest(node)
+                if digest is not None:
+                    folders_by_digest[digest].append(node)
+
+        folder_groups: list[_FolderGroup] = []
+        for digest, nodes in folders_by_digest.items():
+            if len(nodes) < 2:
+                continue
+            paths = sorted(n.rel_posix for n in nodes)
+            count = len(paths)
+            sample = nodes[0]
+            unique_inodes: dict[tuple[int, int], int] = {}
+            for node in nodes:
+                _collect_folder_inodes(node, unique_inodes)
+            total_unique_inode_bytes = sum(unique_inodes.values())
+            folder_groups.append(_FolderGroup(
+                file_count=sample.file_count,
+                size_per_folder=sample.size,
+                count=count,
+                reclaimable_bytes=max(0, total_unique_inode_bytes - sample.size),
+                digest=digest,
+                paths=paths,
+            ))
+        folder_groups.sort(key=lambda g: (-g.reclaimable_bytes, g.paths[0]))
+        hashed_files = hashed_counter[0]
     except OSError as error:
         errors.append(f"{label(root, root)}: {error}")
-
-    # Pass 2: hash only size-matched file candidates and structurally matched folders.
-    partial_cache: dict[tuple[int, int, int, int, int, int], str] = {}
-    full_cache: dict[tuple[int, int, int, int, int, int], str] = {}
-    failed_files: set[Path] = set()
-    seen_inodes_hashed: set[tuple[int, int]] = set()
-    bytes_counter = [0]
-    hashed_counter = [0]
-
-    def _record_hashed(inode: tuple[int, int]) -> None:
-        if inode not in seen_inodes_hashed:
-            seen_inodes_hashed.add(inode)
-            hashed_counter[0] = len(seen_inodes_hashed)
-
-    def _verify_unchanged(entry: _FileEntry, actual: os.stat_result) -> None:
-        if content_signature(actual) != content_signature(entry.info):
-            raise OSError("file changed since initial metadata scan")
-
-    by_size: dict[int, list[_FileEntry]] = defaultdict(list)
-    for entry in all_files:
-        by_size[entry.size].append(entry)
-
-    file_groups_raw: dict[tuple[int, str], dict[tuple[int, int], _FileEntry]] = defaultdict(dict)
-    aliases_by_group: dict[tuple[int, str], int] = defaultdict(int)
-
-    for size, entries in by_size.items():
-        distinct_inodes = {e.inode for e in entries}
-        if len(distinct_inodes) < 2:
-            continue
-
-        if size > PARTIAL_THRESHOLD:
-            partial_buckets: dict[str, list[_FileEntry]] = defaultdict(list)
-            for entry in entries:
-                try:
-                    p_digest, info, _ = _hash_partial_file(entry.path, partial_cache)
-                    _verify_unchanged(entry, info)
-                    _record_hashed(entry.inode)
-                    partial_buckets[p_digest].append(entry)
-                    progress.maybe_report(
-                        f"Hashing candidates: {hashed_counter[0]} files hashed..."
-                    )
-                except OSError as error:
-                    if entry.path not in failed_files:
-                        failed_files.add(entry.path)
-                        errors.append(f"{label(entry.path, root)}: {error}")
-            candidate_buckets = [
-                bucket for bucket in partial_buckets.values()
-                if len({e.inode for e in bucket}) >= 2
-            ]
-        else:
-            candidate_buckets = [entries]
-
-        for bucket in candidate_buckets:
-            for entry in bucket:
-                try:
-                    digest, info, _ = _hash_full_file(
-                        entry.path, full_cache, progress, bytes_counter, hashed_counter
-                    )
-                    _verify_unchanged(entry, info)
-                    _record_hashed(entry.inode)
-                    group_key = (size, digest)
-                    group_distinct = file_groups_raw[group_key]
-                    if entry.inode in group_distinct:
-                        aliases_by_group[group_key] += 1
-                    else:
-                        group_distinct[entry.inode] = entry
-                except OSError as error:
-                    if entry.path not in failed_files:
-                        failed_files.add(entry.path)
-                        errors.append(f"{label(entry.path, root)}: {error}")
-
-    file_groups: list[_FileGroup] = []
-    aliases_ignored = 0
-    for (size, digest), distinct in file_groups_raw.items():
-        if len(distinct) < 2:
-            continue
-        aliases_ignored += aliases_by_group.get((size, digest), 0)
-        paths = sorted(e.rel_posix for e in distinct.values())
-        count = len(paths)
-        file_groups.append(_FileGroup(
-            size=size,
-            count=count,
-            reclaimable_bytes=size * (count - 1),
-            digest=digest,
-            paths=paths,
-        ))
-    file_groups.sort(key=lambda g: (-g.reclaimable_bytes, g.paths[0]))
-    reclaimable_file_bytes = sum(g.reclaimable_bytes for g in file_groups)
-
-    # Folder content digesting for structurally matching nonempty folders only.
-    folder_digest_cache: dict[str, str | None] = {}
-
-    def compute_folder_digest(node: _FolderNode) -> str | None:
-        if node.rel_posix in folder_digest_cache:
-            return folder_digest_cache[node.rel_posix]
-        records: list[tuple[str, str, int | str]] = []
-        for kind, name, child in node.children:
-            if kind == "directory":
-                assert isinstance(child, _FolderNode)
-                child_digest = compute_folder_digest(child)
-                if child_digest is None:
-                    folder_digest_cache[node.rel_posix] = None
-                    return None
-                records.append(("directory", name, child_digest))
-            else:
-                assert isinstance(child, _FileEntry)
-                if child.path in failed_files:
-                    folder_digest_cache[node.rel_posix] = None
-                    return None
-                try:
-                    digest, info, _ = _hash_full_file(
-                        child.path, full_cache, progress, bytes_counter, hashed_counter
-                    )
-                    _verify_unchanged(child, info)
-                    _record_hashed(child.inode)
-                    records.append(("file", name, info.st_size, digest))
-                except OSError as error:
-                    failed_files.add(child.path)
-                    errors.append(f"{label(child.path, root)}: {error}")
-                    folder_digest_cache[node.rel_posix] = None
-                    return None
-        folder_digest = hashlib.sha256(
-            json.dumps(records, ensure_ascii=True, separators=(",", ":")).encode("utf-8")
-        ).hexdigest()
-        folder_digest_cache[node.rel_posix] = folder_digest
-        return folder_digest
-
-    folders_by_digest: dict[str, list[_FolderNode]] = defaultdict(list)
-    for nodes in folders_by_struct.values():
-        if len(nodes) < 2:
-            continue
-        for node in nodes:
-            digest = compute_folder_digest(node)
-            if digest is not None:
-                folders_by_digest[digest].append(node)
-
-    folder_groups: list[_FolderGroup] = []
-    for digest, nodes in folders_by_digest.items():
-        if len(nodes) < 2:
-            continue
-        paths = sorted(n.rel_posix for n in nodes)
-        count = len(paths)
-        sample = nodes[0]
-        folder_groups.append(_FolderGroup(
-            file_count=sample.file_count,
-            size_per_folder=sample.size,
-            count=count,
-            reclaimable_bytes=sample.size * (count - 1),
-            digest=digest,
-            paths=paths,
-        ))
-    folder_groups.sort(key=lambda g: (-g.reclaimable_bytes, g.paths[0]))
-
-    hashed_files = hashed_counter[0]
+        file_groups = []
+        folder_groups = []
+        reclaimable_file_bytes = 0
+        aliases_ignored = 0
+        hashed_files = 0
+    finally:
+        if root_fd is not None:
+            os.close(root_fd)
 
     if output_format == "json":
         _emit_duplicate_json(
@@ -1561,6 +1804,10 @@ def duplicate_report(
 
     if output_format == "csv":
         _emit_duplicate_csv(file_groups, folder_groups)
+        if skipped:
+            print(f"Skipped {len(skipped)} entries.", file=sys.stderr)
+        for message in errors:
+            print(f"ERROR: {message}", file=sys.stderr)
         return 1 if errors else 0
 
     print("\nMatching files (SHA-256 contents, regardless of filename):")

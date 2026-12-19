@@ -841,9 +841,19 @@ class TestXDGDownloadsResolution(BaseOrganizerTest):
         _write_text(user_dirs, 'XDG_DOWNLOAD_DIR="${HOME}/Other Downloads"\n')
         self.assertEqual(fo.resolve_default_downloads(), Path(f"{home}/Other Downloads"))
 
-        # Must not execute shell expressions like $(...).
+        # Must not execute shell expressions like $(...) and ignores relative paths.
         _write_text(user_dirs, 'XDG_DOWNLOAD_DIR="$(echo PWNED)"\n')
-        self.assertEqual(fo.resolve_default_downloads(), Path("$(echo PWNED)"))
+        self.assertEqual(fo.resolve_default_downloads(), Path.home() / "Downloads")
+
+        # Relative paths in env var and user-dirs.dirs are ignored; last valid line wins.
+        _write_text(
+            user_dirs,
+            'XDG_DOWNLOAD_DIR="$HOME/First"\n'
+            'XDG_DOWNLOAD_DIR="relative/path"\n'
+            'XDG_DOWNLOAD_DIR="$HOME/Last"\n',
+        )
+        with mock.patch.dict(os.environ, {"XDG_DOWNLOAD_DIR": "relative/env"}):
+            self.assertEqual(fo.resolve_default_downloads(), Path(f"{home}/Last"))
 
         # Escaped quote/backslash inside double quotes.
         _write_text(user_dirs, 'XDG_DOWNLOAD_DIR="$HOME/a\\"b\\\\c"\n')
@@ -1142,6 +1152,279 @@ class TestDuplicateScanner(BaseOrganizerTest):
         )
         self.assertEqual(proc.returncode, 0)
         self.assertEqual(proc.stdout.strip(), "file-organizer 2.0.0")
+
+
+class TestAuditRegressionFixes(BaseOrganizerTest):
+    def test_keyboard_interrupt_during_apply_flushes_completed_moves(self) -> None:
+        _write_text(self.root / "a.txt", "alpha")
+        _write_text(self.root / "b.txt", "beta")
+
+        real_move = fo.move_without_overwriting
+        calls = 0
+
+        def interrupt_on_second(move, config, name_max, *, root_fd=None):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                raise KeyboardInterrupt()
+            return real_move(move, config, name_max, root_fd=root_fd)
+
+        with mock.patch.object(fo, "move_without_overwriting", side_effect=interrupt_on_second):
+            code, _, err = _run_cli([
+                "--folder", str(self.root),
+                "--apply",
+                "--history-file", str(self.history),
+            ])
+
+        self.assertEqual(code, 130)
+        self.assertIn("Stopped.", err)
+        records = _read_jsonl(self.history)
+        self.assertEqual(len(records), 1)
+        self.assertEqual(records[0]["type"], "run")
+        moves = records[0]["moves"]
+        assert isinstance(moves, list)
+        self.assertEqual(len(moves), 1)
+        self.assertEqual(moves[0]["source"], "a.txt")
+
+    def test_symlinked_history_and_config_are_rejected(self) -> None:
+        target_hist = _write_text(self.base / "target_history.jsonl", "")
+        self.history.parent.mkdir(parents=True, exist_ok=True)
+        os.symlink(target_hist, self.history)
+
+        with self.assertRaises(OSError) as ctx_append:
+            fo._append_history(self.history, {"type": "test"})
+        self.assertEqual(ctx_append.exception.errno, errno.ELOOP)
+
+        with self.assertRaises(OSError) as ctx_load:
+            fo._load_history_runs(self.history)
+        self.assertEqual(ctx_load.exception.errno, errno.ELOOP)
+
+        target_cfg = _write_text(self.base / "target_config.json", "{}")
+        link_cfg = self.base / "link_config.json"
+        os.symlink(target_cfg, link_cfg)
+
+        with self.assertRaises(OSError) as ctx_cfg:
+            fo.load_config(link_cfg, explicit=True)
+        self.assertEqual(ctx_cfg.exception.errno, errno.ELOOP)
+
+    def test_preexisting_history_permissions_tightened_to_0600(self) -> None:
+        _write_text(self.history, "")
+        os.chmod(self.history, 0o644)
+        self.assertEqual(os.stat(self.history).st_mode & 0o777, 0o644)
+
+        fo._append_history(self.history, {"type": "note", "run_id": "r1"})
+        self.assertEqual(os.stat(self.history).st_mode & 0o777, 0o600)
+
+    def test_partial_undo_cleans_up_created_dirs_on_retry(self) -> None:
+        # a.txt is moved first (records created_dirs=["Documents"]); b.txt second.
+        # Undo processes in reverse order: b.txt reverts first, a.txt fails with blocker.
+        # Put created_dirs on b.txt (which reverts in attempt 1 while Documents still holds a.txt).
+        _write_text(self.root / "Documents" / "a.txt", "data-a")
+        _write_text(self.root / "Documents" / "b.txt", "data-b")
+        sig_a = list(fo.content_signature((self.root / "Documents" / "a.txt").lstat()))
+        sig_b = list(fo.content_signature((self.root / "Documents" / "b.txt").lstat()))
+        fo._append_history(self.history, {
+            "type": "run",
+            "run_id": "run-dirs",
+            "timestamp": "2026-01-01T00:00:00Z",
+            "root": str(self.root),
+            "moves": [
+                {
+                    "source": "a.txt",
+                    "destination": "Documents/a.txt",
+                    "signature": sig_a,
+                    "created_dirs": [],
+                },
+                {
+                    "source": "b.txt",
+                    "destination": "Documents/b.txt",
+                    "signature": sig_b,
+                    "created_dirs": ["Documents"],
+                },
+            ],
+        })
+        _write_text(self.root / "a.txt", "blocker")
+
+        code1, _, err1 = _run_cli(["--undo", "--history-file", str(self.history)])
+        self.assertEqual(code1, 1)
+        self.assertIn("already exists", err1)
+        self.assertTrue((self.root / "Documents").is_dir())
+        self.assertTrue((self.root / "b.txt").exists())
+
+        (self.root / "a.txt").unlink()
+        code2, out2, err2 = _run_cli(["--undo", "--history-file", str(self.history)])
+        self.assertEqual(code2, 0, err2)
+        self.assertIn("Run marked undone.", out2)
+        self.assertTrue((self.root / "a.txt").exists())
+        self.assertFalse((self.root / "Documents").exists())
+
+    def test_corrupt_history_unhashable_destination_does_not_crash(self) -> None:
+        fo._append_history(self.history, {
+            "type": "run",
+            "run_id": "bad-dest",
+            "timestamp": "2026-01-01T00:00:00Z",
+            "root": str(self.root),
+            "moves": [
+                {"source": "a.txt", "destination": [], "signature": [1, 2, 3, 4, 5]},
+                {"source": "b.txt", "destination": {}, "signature": [1, 2, 3, 4, 5]},
+            ],
+        })
+        fo._append_history(self.history, {
+            "type": "undo_partial",
+            "run_id": "bad-dest",
+            "timestamp": "2026-01-01T00:01:00Z",
+            "reverted": ["other.txt"],
+        })
+
+        code, _, err = _run_cli(["--undo", "--history-file", str(self.history)])
+        self.assertEqual(code, 1)
+        self.assertIn("unsafe relative path", err)
+
+    def test_parse_size_overflow_newline_fractional_and_precision(self) -> None:
+        self.assertEqual(fo.parse_size("9007199254740993"), 9007199254740993)
+        self.assertEqual(fo.parse_size("1.5KiB"), 1536)
+
+        for bad in ("9" * 400, "10\n", "1.9B", "10B\n"):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    fo.parse_size(bad)
+
+    def test_duplicates_csv_writes_errors_to_stderr_and_keeps_stdout_valid(self) -> None:
+        if _is_root_user():
+            self.skipTest("running as root ignores POSIX read permissions")
+
+        _write_bytes(self.root / "dup1.bin", b"same-data")
+        _write_bytes(self.root / "dup2.bin", b"same-data")
+        locked = self.root / "locked_dir"
+        locked.mkdir()
+        os.chmod(locked, 0o000)
+        try:
+            code, out, err = _run_cli([
+                "--folder", str(self.root), "--duplicates", "--format", "csv"
+            ])
+        finally:
+            os.chmod(locked, 0o755)
+
+        self.assertEqual(code, 1)
+        self.assertIn("ERROR:", err)
+        self.assertIn("locked_dir", err)
+        rows = list(csv.reader(io.StringIO(out)))
+        self.assertEqual(rows[0], [
+            "kind", "group", "count", "item_size_bytes",
+            "reclaimable_bytes", "file_count", "digest", "path",
+        ])
+        self.assertEqual(len(rows), 3)
+        self.assertEqual({r[0] for r in rows[1:]}, {"file"})
+
+    def test_surrogateescape_filename_in_json_and_csv(self) -> None:
+        bad_name_1 = os.fsdecode(b"dup_\xff_1.bin")
+        bad_name_2 = os.fsdecode(b"dup_\xff_2.bin")
+        _write_bytes(self.root / bad_name_1, b"surrogate-dup")
+        _write_bytes(self.root / bad_name_2, b"surrogate-dup")
+
+        code_json, out_json, err_json = _run_cli([
+            "--folder", str(self.root), "--duplicates", "--format", "json"
+        ])
+        self.assertEqual(code_json, 0, err_json)
+        out_json.encode("ascii")  # ensure_ascii=True
+        data = json.loads(out_json)
+        self.assertEqual(len(data["file_groups"]), 1)
+
+        code_csv, out_csv, err_csv = _run_cli([
+            "--folder", str(self.root), "--duplicates", "--format", "csv"
+        ])
+        self.assertEqual(code_csv, 0, err_csv)
+        out_csv.encode("utf-8", errors="strict")
+        rows = list(csv.reader(io.StringIO(out_csv)))
+        self.assertEqual(len(rows), 3)
+        self.assertTrue(all("\\udcff" in r[7] for r in rows[1:]))
+
+    def test_hardlinked_duplicate_folders_report_zero_reclaimable(self) -> None:
+        src = _write_bytes(self.root / "folder_a" / "payload.bin", b"X" * 128)
+        dst = self.root / "folder_b" / "payload.bin"
+        dst.parent.mkdir()
+        os.link(src, dst)
+
+        code_json, out_json, err_json = _run_cli([
+            "--folder", str(self.root), "--duplicates", "--format", "json"
+        ])
+        self.assertEqual(code_json, 0, err_json)
+        data = json.loads(out_json)
+        self.assertEqual(len(data["folder_groups"]), 1)
+        self.assertEqual(data["folder_groups"][0]["reclaimable_bytes"], 0)
+
+        code_csv, out_csv, err_csv = _run_cli([
+            "--folder", str(self.root), "--duplicates", "--format", "csv"
+        ])
+        self.assertEqual(code_csv, 0, err_csv)
+        rows = list(csv.reader(io.StringIO(out_csv)))
+        folder_rows = [r for r in rows[1:] if r[0] == "folder"]
+        self.assertEqual(len(folder_rows), 2)
+        self.assertTrue(all(r[4] == "0" for r in folder_rows))
+
+    def test_partial_threshold_boundary_exact_vs_plus_one(self) -> None:
+        exact_dir = self.base / "exact_threshold"
+        exact_dir.mkdir()
+        exact_data = b"A" * fo.PARTIAL_THRESHOLD
+        _write_bytes(exact_dir / "f1.bin", exact_data)
+        _write_bytes(exact_dir / "f2.bin", exact_data)
+
+        with mock.patch.object(fo, "_hash_partial_file", wraps=fo._hash_partial_file) as spy_exact:
+            code_e, out_e, err_e = _run_cli([
+                "--folder", str(exact_dir), "--duplicates", "--format", "json"
+            ])
+        self.assertEqual(code_e, 0, err_e)
+        self.assertEqual(spy_exact.call_count, 0)
+        self.assertEqual(len(json.loads(out_e)["file_groups"]), 1)
+
+        over_dir = self.base / "over_threshold"
+        over_dir.mkdir()
+        over_data = b"B" * (fo.PARTIAL_THRESHOLD + 1)
+        _write_bytes(over_dir / "f1.bin", over_data)
+        _write_bytes(over_dir / "f2.bin", over_data)
+
+        with mock.patch.object(fo, "_hash_partial_file", wraps=fo._hash_partial_file) as spy_over:
+            code_o, out_o, err_o = _run_cli([
+                "--folder", str(over_dir), "--duplicates", "--format", "json"
+            ])
+        self.assertEqual(code_o, 0, err_o)
+        self.assertEqual(spy_over.call_count, 2)
+        self.assertEqual(len(json.loads(out_o)["file_groups"]), 1)
+
+    def test_example_config_loads_cleanly(self) -> None:
+        example_path = REPO_ROOT / "contrib" / "config.example.json"
+        loaded = fo.load_config(example_path, explicit=True)
+        self.assertIn("3DModels", loaded.categories)
+        self.assertEqual(loaded.min_size, 1)
+
+    def test_fifo_inside_subdirectory_excludes_folder_from_groups(self) -> None:
+        if not hasattr(os, "mkfifo"):
+            self.skipTest("mkfifo not supported")
+        _write_bytes(self.root / "dir_a" / "same.bin", b"same")
+        _write_bytes(self.root / "dir_b" / "same.bin", b"same")
+        os.mkfifo(self.root / "dir_a" / "pipe")
+
+        code, out, err = _run_cli([
+            "--folder", str(self.root), "--duplicates", "--format", "json"
+        ])
+        self.assertEqual(code, 0, err)
+        data = json.loads(out)
+        self.assertEqual(data["folder_groups"], [])
+        self.assertEqual(len(data["file_groups"]), 1)
+        self.assertTrue(any("dir_a/pipe" in s for s in data["skipped"]))
+
+    def test_fit_filename_rejects_zero_budget_without_number(self) -> None:
+        with self.assertRaises(OSError) as ctx:
+            fo._fit_filename("report", ".tar.gz", None, len(".tar.gz"))
+        self.assertEqual(ctx.exception.errno, errno.ENAMETOOLONG)
+
+    def test_category_whitespace_control_and_dotdot_extension_rejected(self) -> None:
+        for bad_cat in ("   ", "bad\nname", "bad\x7fname"):
+            with self.subTest(bad_cat=bad_cat):
+                with self.assertRaises(ValueError):
+                    fo._validate_category_name(bad_cat)
+        with self.assertRaises(ValueError):
+            fo._validate_extensions([".."], "Docs")
 
 
 if __name__ == "__main__":
