@@ -26,7 +26,7 @@ Settings in `config.example.json`:
 - `categories` — custom category-to-extension mappings (for example, `"3DModels": [".stl", ".obj", ".3mf"]`).
 - `extend_categories` — when `true`, merges your categories with the built-in defaults instead of replacing them.
 - `exclude` — folder names or glob patterns to skip.
-- `min_size` — minimum file size to consider (for example, `"1B"`).
+- `min_size` — minimum file size for duplicate *file* matching (for example, `"1B"`); 0-byte files still participate in folder structure checks.
 - `by_date` — when `true`, sorts files into date-based subfolders.
 
 ## 3. Nemo Right-Click Action (Linux Mint)
@@ -39,7 +39,7 @@ cp contrib/file-organizer.nemo_action ~/.local/share/nemo/actions/
 nemo -q
 ```
 
-Right-click any folder in Nemo and choose **Preview File Organizer**. It opens a terminal and runs a dry-run preview (`file-organizer --folder "$1"`) without moving files.
+Right-click any folder in Nemo and choose **Preview File Organizer**. It opens a terminal and runs a safe dry-run preview (`--folder "$1"`) without moving files—it never auto-applies changes. If `file-organizer` is not on `PATH` in the GUI session, the action falls back to `~/.local/bin/file-organizer`.
 
 ## 4. systemd User Timer (Weekly Preview)
 

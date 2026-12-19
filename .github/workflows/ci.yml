@@ -4,11 +4,9 @@ on:
   push:
     branches:
       - main
-      - "feat/**"
   pull_request:
     branches:
       - main
-      - "feat/**"
 
 jobs:
   test:
@@ -38,3 +36,11 @@ jobs:
 
       - name: Check CLI version output
         run: python3 file_organizer.py --version
+
+      - name: Verify example config loads
+        run: python3 -c 'from pathlib import Path; import file_organizer; file_organizer.load_config(Path("contrib/config.example.json"), explicit=True)'
+
+      - name: Install package without dependencies and verify entry point
+        run: |
+          python3 -m pip install --no-deps .
+          file-organizer --version
