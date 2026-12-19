@@ -1,0 +1,36 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "file-organizer-mint"
+version = "2.0.0"
+description = "Preview-first Linux file organizer with safe hard-link moves, undo journal, and SHA-256 duplicate scanner"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.10"
+dependencies = []
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Environment :: Console",
+    "Intended Audience :: End Users/Desktop",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: System :: Filesystems",
+    "Topic :: Utilities",
+]
+
+[project.scripts]
+file-organizer = "file_organizer:main"
+
+[project.urls]
+Homepage = "https://github.com/Malik-btw/File-Organizer-Script-MintOS-.git"
+Repository = "https://github.com/Malik-btw/File-Organizer-Script-MintOS-.git"
+
+[tool.setuptools]
+py-modules = ["file_organizer"]

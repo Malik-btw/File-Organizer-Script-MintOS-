@@ -1,0 +1,19 @@
+# Byte-compiled / cache
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Packaging / distribution
+*.egg-info/
+dist/
+build/
+
+# Virtual environments
+.venv/
+
+# Test / tool caches
+.pytest_cache/
+
+# Editor / OS files
+*.swp
+.DS_Store
