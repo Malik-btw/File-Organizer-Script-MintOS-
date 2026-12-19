@@ -1,0 +1,8 @@
+[Unit]
+Description=Preview file organization plan (file-organizer)
+Documentation=https://github.com/Malik-btw/File-Organizer-Script-MintOS-.git
+
+[Service]
+Type=oneshot
+# Preview-first by default. To apply changes automatically, append --apply.
+ExecStart=%h/.local/bin/file-organizer --summary-only

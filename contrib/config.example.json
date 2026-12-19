@@ -1,0 +1,14 @@
+{
+  "categories": {
+    "3DModels": [".stl", ".obj", ".3mf"]
+  },
+  "extend_categories": true,
+  "exclude": [
+    "node_modules",
+    ".git",
+    "__pycache__",
+    "*.iso.part"
+  ],
+  "min_size": "1B",
+  "by_date": false
+}

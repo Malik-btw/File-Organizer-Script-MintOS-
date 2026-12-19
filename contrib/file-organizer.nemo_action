@@ -1,0 +1,9 @@
+[Nemo Action]
+Name=Preview File Organizer
+Comment=Preview how files in this folder would be organized (dry run)
+Exec=x-terminal-emulator -e sh -c 'file-organizer --folder "$1"; echo; printf "Press Enter to close... "; read -r _' _ %F
+Icon-Name=folder-saved-search
+Selection=s
+Extensions=dir;
+Quote=double
+EscapeSpaces=false
