@@ -3,12 +3,12 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Platform-Linux-1b2429?style=flat-square&logo=linux&logoColor=86be43&labelColor=11181c" alt="Platform: Linux"/>
-  <img src="https://img.shields.io/badge/Python-3.10%2B-1b2429?style=flat-square&logo=python&logoColor=6ee7b7&labelColor=11181c" alt="Python 3.10+"/>
-  <img src="https://img.shields.io/badge/Dependencies-Stdlib%20Only-1b2429?style=flat-square&labelColor=11181c&color=86be43" alt="Dependencies: Stdlib Only"/>
-  <img src="https://img.shields.io/badge/Extensions-102%20%2B%20Others-1b2429?style=flat-square&labelColor=11181c&color=6ee7b7" alt="102 Extensions plus Others"/>
-  <img src="https://img.shields.io/badge/Version-2.0.0-1b2429?style=flat-square&labelColor=11181c&color=86be43" alt="Version 2.0.0"/>
-  <img src="https://img.shields.io/badge/License-MIT-1b2429?style=flat-square&labelColor=11181c&color=6ee7b7" alt="License: MIT"/>
+  <img src="https://img.shields.io/badge/Platform-Linux-1e1c2e?style=flat-square&logo=linux&logoColor=cba6f7&labelColor=11111b" alt="Platform: Linux"/>
+  <img src="https://img.shields.io/badge/Python-3.10%2B-1e1c2e?style=flat-square&logo=python&logoColor=b4befe&labelColor=11111b" alt="Python 3.10+"/>
+  <img src="https://img.shields.io/badge/Dependencies-Stdlib%20Only-1e1c2e?style=flat-square&labelColor=11111b&color=cba6f7" alt="Dependencies: Stdlib Only"/>
+  <img src="https://img.shields.io/badge/Extensions-102%20%2B%20Others-1e1c2e?style=flat-square&labelColor=11111b&color=b4befe" alt="102 Extensions plus Others"/>
+  <img src="https://img.shields.io/badge/Version-2.0.0-1e1c2e?style=flat-square&labelColor=11111b&color=cba6f7" alt="Version 2.0.0"/>
+  <img src="https://img.shields.io/badge/License-MIT-1e1c2e?style=flat-square&labelColor=11111b&color=b4befe" alt="License: MIT"/>
 </p>
 
 A preview-first Python command-line utility for Linux that organizes loose files into category folders (with full undo support) and detects duplicate files and folders using a two-pass SHA-256 scanner without deleting anything automatically.

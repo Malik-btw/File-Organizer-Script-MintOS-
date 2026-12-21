@@ -3,21 +3,21 @@
   <desc id="banner-desc">Linux Mint-themed terminal banner for File Organizer for Linux: Preview-First CLI, Zero-Overwrite Hard-Link Moves, and SHA-256 Duplicate Scanner. Python 3.10+, Stdlib Only, 61 Extensions plus Others.</desc>
   <defs>
     <linearGradient id="bg-grad" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#11181c"/>
-      <stop offset="100%" stop-color="#162025"/>
+      <stop offset="0%" stop-color="#11111b"/>
+      <stop offset="100%" stop-color="#161522"/>
     </linearGradient>
     <linearGradient id="accent-line" x1="0%" y1="0%" x2="100%" y2="0%">
-      <stop offset="0%" stop-color="#86be43"/>
-      <stop offset="55%" stop-color="#6ee7b7"/>
-      <stop offset="100%" stop-color="#86be43" stop-opacity="0.15"/>
+      <stop offset="0%" stop-color="#cba6f7"/>
+      <stop offset="55%" stop-color="#b4befe"/>
+      <stop offset="100%" stop-color="#cba6f7" stop-opacity="0.15"/>
     </linearGradient>
     <radialGradient id="mint-glow" cx="84%" cy="52%" r="32%">
-      <stop offset="0%" stop-color="#86be43" stop-opacity="0.16"/>
-      <stop offset="60%" stop-color="#6ee7b7" stop-opacity="0.04"/>
-      <stop offset="100%" stop-color="#11181c" stop-opacity="0"/>
+      <stop offset="0%" stop-color="#cba6f7" stop-opacity="0.16"/>
+      <stop offset="60%" stop-color="#b4befe" stop-opacity="0.04"/>
+      <stop offset="100%" stop-color="#11111b" stop-opacity="0"/>
     </radialGradient>
     <filter id="card-shadow" x="-3%" y="-6%" width="106%" height="118%">
-      <feDropShadow dx="0" dy="4" stdDeviation="6" flood-color="#05080a" flood-opacity="0.45"/>
+      <feDropShadow dx="0" dy="4" stdDeviation="6" flood-color="#0a090f" flood-opacity="0.45"/>
     </filter>
     <clipPath id="card-clip">
       <rect x="8" y="8" width="848" height="175" rx="14"/>
@@ -42,14 +42,14 @@
   </defs>
 
   <g filter="url(#card-shadow)">
-    <rect x="8" y="8" width="848" height="175" rx="14" fill="url(#bg-grad)" stroke="#2a363d" stroke-width="1"/>
+    <rect x="8" y="8" width="848" height="175" rx="14" fill="url(#bg-grad)" stroke="#313244" stroke-width="1"/>
   </g>
 
   <g clip-path="url(#card-clip)">
     <rect x="8" y="8" width="848" height="175" fill="url(#mint-glow)"/>
     <rect x="8" y="8" width="848" height="3" fill="url(#accent-line)"/>
 
-    <g fill="#2a363d" fill-opacity="0.45">
+    <g fill="#313244" fill-opacity="0.45">
       <circle cx="652" cy="44" r="1.3"/>
       <circle cx="678" cy="44" r="1.3"/>
       <circle cx="704" cy="44" r="1.3"/>
@@ -72,39 +72,39 @@
     </g>
 
     <g transform="translate(38, 30)">
-      <circle cx="6" cy="7" r="4.2" fill="#86be43"/>
-      <circle cx="21" cy="7" r="4.2" fill="#6ee7b7"/>
-      <circle cx="36" cy="7" r="4.2" fill="#475569"/>
-      <text x="54" y="11" class="mono" font-size="11.5" fill="#94a3b8">malik@mint:~/Downloads</text>
-      <circle cx="222" cy="7" r="3" fill="#86be43" class="pulse-dot"/>
+      <circle cx="6" cy="7" r="4.2" fill="#cba6f7"/>
+      <circle cx="21" cy="7" r="4.2" fill="#b4befe"/>
+      <circle cx="36" cy="7" r="4.2" fill="#585b70"/>
+      <text x="54" y="11" class="mono" font-size="11.5" fill="#a6adc8">malik@mint:~/Downloads</text>
+      <circle cx="222" cy="7" r="3" fill="#cba6f7" class="pulse-dot"/>
     </g>
 
-    <text x="38" y="88" class="sans" font-size="31" font-weight="700" letter-spacing="-0.4" fill="#e2e8f0">File Organizer for Linux</text>
+    <text x="38" y="88" class="sans" font-size="31" font-weight="700" letter-spacing="-0.4" fill="#cdd6f4">File Organizer for Linux</text>
 
-    <text x="38" y="117" class="sans" font-size="13.2" font-weight="500" fill="#94a3b8">Preview-First CLI<tspan fill="#6ee7b7" dx="8" dy="0">|</tspan><tspan dx="8">Zero-Overwrite Hard-Link Moves</tspan><tspan fill="#6ee7b7" dx="8">|</tspan><tspan dx="8">SHA-256 Duplicate Scanner</tspan></text>
+    <text x="38" y="117" class="sans" font-size="13.2" font-weight="500" fill="#a6adc8">Preview-First CLI<tspan fill="#b4befe" dx="8" dy="0">|</tspan><tspan dx="8">Zero-Overwrite Hard-Link Moves</tspan><tspan fill="#b4befe" dx="8">|</tspan><tspan dx="8">SHA-256 Duplicate Scanner</tspan></text>
 
     <g transform="translate(38, 136)">
-      <rect x="0" y="0" width="118" height="27" rx="13.5" fill="#1b2429" stroke="#364f33" stroke-width="1"/>
-      <circle cx="15" cy="13.5" r="3.2" fill="#86be43"/>
-      <text x="26" y="17.5" class="mono" font-size="11" fill="#e2e8f0">Python 3.10+</text>
+      <rect x="0" y="0" width="118" height="27" rx="13.5" fill="#1e1c2e" stroke="#31264b" stroke-width="1"/>
+      <circle cx="15" cy="13.5" r="3.2" fill="#cba6f7"/>
+      <text x="26" y="17.5" class="mono" font-size="11" fill="#cdd6f4">Python 3.10+</text>
 
-      <rect x="128" y="0" width="114" height="27" rx="13.5" fill="#1b2429" stroke="#2c4a43" stroke-width="1"/>
-      <circle cx="143" cy="13.5" r="3.2" fill="#6ee7b7"/>
-      <text x="154" y="17.5" class="mono" font-size="11" fill="#e2e8f0">Stdlib Only</text>
+      <rect x="128" y="0" width="114" height="27" rx="13.5" fill="#1e1c2e" stroke="#2c2246" stroke-width="1"/>
+      <circle cx="143" cy="13.5" r="3.2" fill="#b4befe"/>
+      <text x="154" y="17.5" class="mono" font-size="11" fill="#cdd6f4">Stdlib Only</text>
 
-      <rect x="252" y="0" width="192" height="27" rx="13.5" fill="#1b2429" stroke="#2a363d" stroke-width="1"/>
-      <circle cx="267" cy="13.5" r="3.2" fill="#86be43"/>
-      <text x="278" y="17.5" class="mono" font-size="11" fill="#e2e8f0">61 Extensions + Others</text>
+      <rect x="252" y="0" width="192" height="27" rx="13.5" fill="#1e1c2e" stroke="#313244" stroke-width="1"/>
+      <circle cx="267" cy="13.5" r="3.2" fill="#cba6f7"/>
+      <text x="278" y="17.5" class="mono" font-size="11" fill="#cdd6f4">61 Extensions + Others</text>
     </g>
 
     <g transform="translate(684, 52)">
-      <rect x="0" y="0" width="114" height="92" rx="12" fill="#1b2429" stroke="#2d4430" stroke-width="1.2"/>
-      <path d="M18 32 C18 28 21 25 25 25 L43 25 L49 32 L89 32 C93 32 96 35 96 39 L96 68 C96 72 93 75 89 75 L25 75 C21 75 18 72 18 68 Z" fill="#11181c" stroke="#86be43" stroke-width="1.6"/>
-      <line x1="32" y1="47" x2="62" y2="47" stroke="#6ee7b7" stroke-width="2" stroke-linecap="round"/>
-      <line x1="32" y1="56" x2="54" y2="56" stroke="#94a3b8" stroke-width="2" stroke-linecap="round"/>
-      <line x1="32" y1="65" x2="48" y2="65" stroke="#475569" stroke-width="2" stroke-linecap="round"/>
-      <circle cx="75" cy="56" r="11" fill="#1b2429" stroke="#86be43" stroke-width="1.5"/>
-      <path d="M70.5 56 L73.8 59.3 L79.8 52.7" fill="none" stroke="#6ee7b7" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+      <rect x="0" y="0" width="114" height="92" rx="12" fill="#1e1c2e" stroke="#281f3d" stroke-width="1.2"/>
+      <path d="M18 32 C18 28 21 25 25 25 L43 25 L49 32 L89 32 C93 32 96 35 96 39 L96 68 C96 72 93 75 89 75 L25 75 C21 75 18 72 18 68 Z" fill="#11111b" stroke="#cba6f7" stroke-width="1.6"/>
+      <line x1="32" y1="47" x2="62" y2="47" stroke="#b4befe" stroke-width="2" stroke-linecap="round"/>
+      <line x1="32" y1="56" x2="54" y2="56" stroke="#a6adc8" stroke-width="2" stroke-linecap="round"/>
+      <line x1="32" y1="65" x2="48" y2="65" stroke="#585b70" stroke-width="2" stroke-linecap="round"/>
+      <circle cx="75" cy="56" r="11" fill="#1e1c2e" stroke="#cba6f7" stroke-width="1.5"/>
+      <path d="M70.5 56 L73.8 59.3 L79.8 52.7" fill="none" stroke="#b4befe" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
     </g>
   </g>
 </svg>
